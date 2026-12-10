@@ -208,7 +208,7 @@ lookup_reliability <- function(result, df, response) {
 
 
 # Mandatory: year, species, group, count.
-# Optional: site, latitude, longitude (all independent optional fields).
+# Optional: site, latitude, longitude, data_source (all independent optional fields).
 read_counts <- function(path) {
   x <- tryCatch(
     read.csv(path, stringsAsFactors = FALSE, check.names = FALSE,
@@ -226,7 +226,10 @@ read_counts <- function(path) {
   if (!"latitude" %in% names(x)) x$latitude <- NA_real_
   if (!"longitude" %in% names(x)) x$longitude <- NA_real_
 
-  x <- x[, c(required_columns, "site", "latitude", "longitude")]
+  if (!"data_source" %in% names(x)) x$data_source <- rep("Unspecified", nrow(x))
+  x <- x[, c(required_columns, "site", "latitude", "longitude", "data_source")]
+  x$data_source <- trimws(as.character(x$data_source))
+  x$data_source[is.na(x$data_source) | !nzchar(x$data_source)] <- "Unspecified"
   x$year <- suppressWarnings(as.numeric(as.character(x$year)))
   x$count <- suppressWarnings(as.numeric(as.character(x$count)))
   x$latitude <- suppressWarnings(as.numeric(as.character(x$latitude)))
@@ -253,7 +256,7 @@ read_counts <- function(path) {
   # Incomplete coordinate pairs are allowed; only complete pairs are mapped.
   x$year <- as.integer(x$year)
   x %>%
-    group_by(year, group, species, site) %>%
+    group_by(year, group, species, site, data_source) %>%
     summarise(
       count = sum(count),
       latitude = {
@@ -266,7 +269,7 @@ read_counts <- function(path) {
       },
       .groups = "drop"
     ) %>%
-    arrange(year, group, species, site)
+    arrange(year, group, species, site, data_source)
 }
 
 # Fit each annual response with an appropriate observation model:
@@ -462,7 +465,8 @@ plot_series <- function(df, result, response, heading, ylab) {
     geom_line(aes(y = predicted), color = "#d47734", linewidth = 2,
               na.rm = TRUE) +
     scale_x_continuous(breaks = pretty(df$year, n = 8)) +
-    labs(title = heading, subtitle = subtitle, x = "Year", y = ylab,
+    labs(title = heading, subtitle = paste(strwrap(subtitle, width = 38), collapse = "\n"),
+         x = "Year", y = ylab,
          caption = "Blue: observations | Orange: modelled trend") +
     theme_minimal(base_size = 12) +
     theme(plot.title = element_text(face = "bold"),
@@ -480,7 +484,7 @@ Column {.sidebar data-width=350}
 fileInput("uploaded_csv", "Upload your own CSV (optional)",
           accept = c(".csv", "text/csv"))
 helpText("Default: synthetic_pollinator_counts_2014_2026_3sites.csv")
-helpText("Required: year, species, group, count. Optional: site, latitude, longitude.")
+helpText("Required: year, species, group, count. Optional: site, latitude, longitude, data_source.")
 
 counts_data <- reactive({
   path <- if (is.null(input$uploaded_csv)) default_file else input$uploaded_csv$datapath
@@ -499,8 +503,26 @@ output$data_summary <- renderText({
 })
 verbatimTextOutput("data_summary")
 
-output$site_selector <- renderUI({
+output$data_source_selector <- renderUI({
+  sources <- sort(unique(counts_data()$data_source))
+  choices <- c("All data types" = "", setNames(sources, sources))
+  current <- isolate(input$selected_data_source)
+  selectInput("selected_data_source", "Data type", choices = choices,
+              selectize = FALSE,
+              selected = if (length(current) && current %in% choices) current else "")
+})
+uiOutput("data_source_selector")
+
+source_data <- reactive({
   dat <- counts_data()
+  source <- input$selected_data_source
+  if (length(source) && nzchar(source))
+    dat <- filter(dat, data_source == source)
+  dat
+})
+
+output$site_selector <- renderUI({
+  dat <- source_data()
   choices <- c("All", sort(setdiff(unique(dat$site), "Unspecified")))
   current <- isolate(input$selected_site)
   selectInput("selected_site", "Select site", choices = choices,
@@ -510,7 +532,7 @@ output$site_selector <- renderUI({
 uiOutput("site_selector")
 
 output$group_selector <- renderUI({
-  dat <- counts_data()
+  dat <- source_data()
   req(input$selected_site)
   if (input$selected_site != "All")
     dat <- dat %>% filter(site == input$selected_site)
@@ -523,12 +545,7 @@ output$group_selector <- renderUI({
 uiOutput("group_selector")
 
 output$species_selector <- renderUI({
-  dat <- counts_data()
-  req(input$selected_site, input$selected_group)
-  if (input$selected_site != "All")
-    dat <- dat %>% filter(site == input$selected_site)
-  if (input$selected_group != "All")
-    dat <- dat %>% filter(group == input$selected_group)
+  dat <- selected_data()
   choices <- sort(unique(dat$species))
   current <- isolate(input$selected_species)
   selectInput("selected_species", "Select species", choices = choices,
@@ -552,6 +569,8 @@ output$download_report <- downloadHandler(
     site_name <- isolate(input$selected_site)
     group_name <- isolate(input$selected_group)
     species_name <- isolate(input$selected_species)
+    source_name <- isolate(input$selected_data_source)
+    if (!length(source_name) || !nzchar(source_name)) source_name <- "All data types"
     community <- community_years()
     individual <- species_years()
     community_abundance <- community_abundance_model()
@@ -582,6 +601,7 @@ output$download_report <- downloadHandler(
       metadata <- grid::textGrob(
         paste0("Site: ", site_name, "    Group: ", group_name,
                "    Species: ", species_name,
+               "    Data type: ", source_name,
                "    Generated: ", format(Sys.Date(), "%Y-%m-%d"),
                "    Panel: ", label),
         x = 0.02, hjust = 0,
@@ -629,7 +649,7 @@ output$download_report <- downloadHandler(
 downloadButton("download_report", "Download current selection (PDF)")
 
 selected_data <- reactive({
-  dat <- counts_data()
+  dat <- source_data()
   req(input$selected_site, input$selected_group)
   if (input$selected_site != "All") dat <- filter(dat, site == input$selected_site)
   if (input$selected_group != "All") dat <- filter(dat, group == input$selected_group)
@@ -728,43 +748,21 @@ Row {data-height=380}
 
 ```{r}
 renderPlot({
-  heading <- if (input$selected_group == "All") "All groups — total abundance" else
-    paste(input$selected_group, "— total abundance")
+  heading <- if (input$selected_group == "All") "All groups" else input$selected_group
   plot_series(community_years(), community_abundance_model(),
               "abundance", heading, "Summed abundance")
 })
 ```
 
-Row {data-height=680}
------------------------------------------------------------------------
-
-### Community abundance model details {data-width=500}
-
-```{r}
-renderTable({
-  model_table(community_abundance_model(), community_years(), "Abundance")
-}, striped = TRUE, spacing = "xs")
-```
-
-
-
-Row {data-height=680}
------------------------------------------------------------------------
-
-
 ### Community species-richness trend {data-width=500}
 
 ```{r}
 renderPlot({
-  heading <- if (input$selected_group == "All") "All groups — species richness" else
-    paste(input$selected_group, "— species richness")
+  heading <- if (input$selected_group == "All") "All groups" else input$selected_group
   plot_series(community_years(), community_richness_model(),
-              "richness", heading, "Number of species with positive count")
+              "richness", heading, "Recorded species")
 })
 ```
-
-Row {data-height=680}
------------------------------------------------------------------------
 
 ### Selected species — abundance trend {data-width=500}
 
@@ -776,9 +774,17 @@ renderPlot({
 })
 ```
 
-
-Row {data-height=680}
+Row {data-height=550}
 -----------------------------------------------------------------------
+
+### Community abundance model details {data-width=500}
+
+```{r}
+renderTable({
+  model_table(community_abundance_model(), community_years(), "Abundance")
+}, striped = TRUE, spacing = "xs")
+```
+
 ### Selected species — model details {data-width=500}
 
 ```{r}
@@ -792,13 +798,17 @@ Row {data-height=500}
 
 ### Interpretation and data assumptions
 
+The optional `data_source` column identifies the sampling method. **All data
+types** pools records across methods. Select one method to view its trend
+separately. Records without a method are labelled **Unspecified**.
+
 The **community abundance** is the sum of recorded species counts for the selected
 site/group (or all sites/groups) in each observed year. **Species richness** is the
 number of distinct species with a positive count in that year. With **All sites**
 selected, abundance is pooled across sites, while richness counts each species
 **only once per year** if detected at any site. These are pooled descriptive
 time series, not a site-replicated hierarchical model. The species selector
-only shows species from the selected site and group.
+only shows species from the selected data type, site, and group.
 
 **Model family is selected automatically for each abundance series.**
 If the underlying selected `count` observations are all non-negative integers
