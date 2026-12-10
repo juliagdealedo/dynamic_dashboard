@@ -11,6 +11,18 @@ resource_files:
 ---
 
 <style>
+/* Reserve room for the Shiny tables and let the row grow if needed. */
+#model-details {
+  min-height: 850px;
+  height: auto !important;
+  flex: 0 0 auto !important;
+}
+#model-details .chart-wrapper {
+  height: auto !important;
+}
+#model-details .chart-shim {
+  position: static;
+}
 /* Keep every plot and its companion table at an equal relative width. */
 .chart-wrapper, .chart-container, .chart-stage { min-width: 0 !important; }
 .chart-wrapper table {
@@ -774,7 +786,7 @@ renderPlot({
 })
 ```
 
-Row {data-height=550}
+Row {#model-details data-height=850}
 -----------------------------------------------------------------------
 
 ### Community abundance model details {data-width=500}

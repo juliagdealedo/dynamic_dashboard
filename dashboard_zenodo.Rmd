@@ -11,6 +11,18 @@ resource_files:
 ---
 
 <style>
+/* Reserve room for the Shiny tables and let the row grow if needed. */
+#model-details {
+  min-height: 850px;
+  height: auto !important;
+  flex: 0 0 auto !important;
+}
+#model-details .chart-wrapper {
+  height: auto !important;
+}
+#model-details .chart-shim {
+  position: static;
+}
 /* Keep every plot and its companion table at an equal relative width. */
 .chart-wrapper, .chart-container, .chart-stage { min-width: 0 !important; }
 .chart-wrapper table {
@@ -29,6 +41,12 @@ resource_files:
 <style>
 /* Keep long DOI and archive paths inside the sidebar. */
 #data_summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+#data_provenance { padding: 8px; overflow-wrap: anywhere; }
+#data_provenance dl {
+  display: grid;
+  grid-template-columns: minmax(100px, 185px) minmax(0, 1fr);
+  gap: 5px 12px;
+}
 
 /* Prevent dashboard panels from expanding to fit tables */
 .chart-wrapper,
@@ -78,7 +96,7 @@ library(httr2)
 library(readr)
 
 # Zenodo public API client (shared functions; no user-specific state).
-DEFAULT_ZENODO_DOI <- "https://doi.org/10.5281/zenodo.23268178"
+DEFAULT_ZENODO_DOI <- "https://doi.org/10.5281/zenodo.25062938"
 
 ZENODO_API <- "https://zenodo.org/api"
 MAX_DOWNLOAD <- 500 * 1024^2
@@ -115,6 +133,73 @@ zenodo_get_record <- function(input) {
   zenodo_request(paste0(ZENODO_API, "/records/", id)) |>
     req_perform() |>
     resp_body_json()
+}
+
+zenodo_first_release <- function(record) {
+  if (identical(as.character(record$versions$index), "1"))
+    return(record$metadata$publication_date)
+
+  concept <- record$conceptrecid
+  if (!isTruthy(concept) || !grepl("^[0-9]+$", concept)) return(NULL)
+
+  tryCatch({
+    history <- zenodo_request(paste0(ZENODO_API, "/records")) |>
+      req_url_query(q = paste0("conceptrecid:", concept), all_versions = "true",
+                    sort = "-version", size = 1) |>
+      req_timeout(5) |>
+      req_retry(max_tries = 1) |>
+      req_perform() |>
+      resp_body_json()
+    if (length(history$hits$hits)) history$hits$hits[[1]]$metadata$publication_date
+  }, error = function(e) NULL)
+}
+
+provenance_value <- function(value) {
+  value <- trimws(as.character(unlist(value, use.names = FALSE)))
+  value <- unique(value[!is.na(value) & nzchar(value)])
+  if (length(value)) paste(value, collapse = "; ") else "Not reported"
+}
+
+zenodo_provenance <- function(record, filename, first_release) {
+  metadata <- record$metadata
+  creators <- lapply(metadata$creators, function(creator) {
+    name <- creator$name
+    if (!isTruthy(name)) name <- creator$person_or_org$name
+    name
+  })
+  rights <- lapply(metadata$rights, function(right) {
+    if (!is.list(right)) return(right)
+    if (isTruthy(right$id)) return(right$id)
+    if (is.list(right$title) && isTruthy(right$title$en)) return(right$title$en)
+    right$title
+  })
+  license <- metadata$license
+  if (is.list(license)) license <- license$id
+  c("Source" = "Zenodo",
+    "Dataset" = provenance_value(metadata$title),
+    "Authors" = provenance_value(creators),
+    "Data file" = filename,
+    "First public release" = provenance_value(first_release),
+    "Version used" = provenance_value(metadata$version),
+    "Version publication date" = provenance_value(metadata$publication_date),
+    "Zenodo record ID" = provenance_value(record$id),
+    "Version DOI" = provenance_value(record$doi),
+    "All-versions DOI" = provenance_value(record$conceptdoi),
+    "Licence" = provenance_value(c(license, rights)))
+}
+
+provenance_pdf_page <- function(fields) {
+  lines <- unlist(Map(function(label, value) {
+    strwrap(paste0(label, ": ", value), width = 105, exdent = 3)
+  }, names(fields), as.character(fields)), use.names = FALSE)
+  pages <- split(lines, (seq_along(lines) - 1L) %/% 30L)
+  for (page in pages) {
+    grid::grid.newpage()
+    grid::grid.text("Data provenance", x = 0.05, y = 0.91, just = "left",
+                    gp = grid::gpar(fontsize = 19, fontface = "bold"))
+    grid::grid.text(paste(page, collapse = "\n"), x = 0.05, y = 0.84,
+                    just = c("left", "top"), gp = grid::gpar(fontsize = 11))
+  }
 }
 
 # List CSV and ZIP files (support both Zenodo response formats)
@@ -180,12 +265,14 @@ zenodo_download_file <- function(record_id, file) {
   tmp
 }
 
-# Find CSV files in data/ or any nested directory under data/
+# List CSV files at any depth, keeping their full paths within the archive.
 zenodo_list_zip_csv <- function(zip_path) {
   contents <- unzip(zip_path, list = TRUE)
   is_csv <- grepl("\\.csv$", contents$Name, ignore.case = TRUE)
-  in_data <- grepl("(^|/)data/", contents$Name, ignore.case = TRUE)
-  contents[is_csv & in_data, , drop = FALSE]
+  csvs <- contents[is_csv, , drop = FALSE]
+  csvs <- csvs[order(csvs$Name, decreasing = TRUE), , drop = FALSE]
+  synthetic <- tolower(basename(csvs$Name)) == tolower(default_file)
+  csvs[c(which(synthetic), which(!synthetic)), , drop = FALSE]
 }
 
 # Read only the selected CSV, without extracting the entire ZIP
@@ -194,7 +281,7 @@ zenodo_read_zip_csv <- function(zip_path, csv_path) {
   selected <- contents[contents$Name == csv_path, , drop = FALSE]
 
   if (nrow(selected) != 1L) {
-    stop("No unique CSV matches that path in data/.")
+    stop("No unique CSV matches that path in the ZIP archive.")
   }
   if (selected$Length > MAX_CSV) {
     stop("The uncompressed CSV exceeds the 100 MB limit.")
@@ -648,7 +735,7 @@ radioButtons(
   choices = c("Default dataset" = "default",
               "Upload a CSV" = "upload",
               "Zenodo (DOI / URL)" = "zenodo"),
-  selected = "default"
+  selected = "zenodo"
 )
 
 conditionalPanel(
@@ -672,7 +759,7 @@ conditionalPanel(
   actionButton("zenodo_download", "Download file", icon = icon("download")),
   conditionalPanel(
     condition = "input.zenodo_file && input.zenodo_file.toLowerCase().endsWith('.zip')",
-    selectInput("zenodo_csv", "CSV inside data/", choices = NULL)
+    selectInput("zenodo_csv", "CSV in ZIP archive", choices = NULL)
   ),
   actionButton("zenodo_load", "Load into dashboard", icon = icon("table")),
   helpText("The last successfully loaded Zenodo CSV remains active until you load another one.")
@@ -682,6 +769,7 @@ helpText("Required: year, species, group, count. Optional: site, latitude, longi
 
 # Session-local state. The global chunk contains functions only, not downloads.
 zenodo_session <- shiny::getDefaultReactiveDomain()
+consulted_on <- format(Sys.Date(), "%Y-%m-%d")
 zenodo_catalog <- reactiveVal(NULL)
 zenodo_downloaded <- reactiveVal(NULL)
 zenodo_loaded <- reactiveVal(NULL)
@@ -698,7 +786,7 @@ invisible(zenodo_session$onSessionEnded(function() {
   if (!is.null(d)) unlink(d$path)
 }))
 
-connect_zenodo <- function() {
+connect_zenodo <- function(load_default = FALSE) {
   req(input$zenodo_doi)
   clear_zenodo_download()
   zenodo_catalog(NULL)
@@ -711,21 +799,25 @@ connect_zenodo <- function() {
     })
     zenodo_catalog(catalog)
     keys <- vapply(catalog$files, function(f) f$key, character(1))
+    keys <- sort(keys, decreasing = TRUE)
+    synthetic <- tolower(basename(keys)) == tolower(default_file)
+    keys <- c(keys[synthetic], keys[!synthetic])
     updateSelectInput(zenodo_session, "zenodo_file",
                       choices = keys, selected = if (length(keys)) keys[1] else character(0))
     showNotification(paste(length(keys), "CSV or ZIP files found."),
                      type = if (length(keys)) "message" else "warning")
+    if (load_default) load_default_zenodo(catalog, keys)
   }, error = function(e) {
     showNotification(paste("Zenodo connection failed:", conditionMessage(e)),
                      type = "error", duration = 10)
   })
 }
 
-# Automatically query the prefilled DOI the first time Zenodo is selected.
-# Local data remain usable without any Zenodo connection.
-observeEvent(input$counts_source, {
+# Wait for both startup inputs before connecting to the prefilled DOI.
+observeEvent(list(input$counts_source, input$zenodo_doi), {
   if (identical(input$counts_source, "zenodo") && is.null(zenodo_catalog())) {
-    connect_zenodo()
+    req(input$zenodo_doi)
+    connect_zenodo(load_default = identical(input$zenodo_doi, DEFAULT_ZENODO_DOI))
   }
 })
 
@@ -737,7 +829,7 @@ observeEvent(input$zenodo_connect, {
 # A change of archive invalidates the temporary download, not the loaded data.
 observeEvent(input$zenodo_file, {
   d <- zenodo_downloaded()
-  if (!is.null(d) && !identical(d$key, input$zenodo_file)) {
+  if (!is.null(d) && isTruthy(input$zenodo_file) && !identical(d$key, input$zenodo_file)) {
     clear_zenodo_download()
   }
 }, ignoreNULL = FALSE, ignoreInit = TRUE)
@@ -756,34 +848,84 @@ output$zenodo_record_info <- renderUI({
   )
 })
 
-# Download a standalone CSV or a ZIP once, then inspect the ZIP's data/ folder.
-observeEvent(input$zenodo_download, {
-  req(identical(input$counts_source, "zenodo"), zenodo_catalog(), input$zenodo_file)
-  catalog <- zenodo_catalog()
-  selected <- Filter(function(f) identical(f$key, input$zenodo_file), catalog$files)
+download_zenodo_selection <- function(catalog, key) {
+  selected <- Filter(function(f) identical(f$key, key), catalog$files)
   req(length(selected) == 1L)
 
   d <- zenodo_downloaded()
-  if (!is.null(d) && identical(d$key, input$zenodo_file) &&
+  if (!is.null(d) && identical(d$key, key) &&
       identical(d$record_id, catalog$record$id) && file.exists(d$path)) {
-    showNotification("This file is already downloaded.", type = "message")
-    return()
+    return(d)
   }
   clear_zenodo_download()
+  path <- withProgress(message = "Downloading Zenodo file...", value = 0.5, {
+    zenodo_download_file(catalog$record$id, selected[[1]])
+  })
+  d <- list(path = path, key = key, record_id = catalog$record$id, csv_paths = NULL)
+  zenodo_downloaded(d)
+  if (grepl("\\.zip$", key, ignore.case = TRUE)) {
+    d$csv_paths <- zenodo_list_zip_csv(path)$Name
+    zenodo_downloaded(d)
+    updateSelectInput(zenodo_session, "zenodo_csv", choices = d$csv_paths,
+                      selected = head(d$csv_paths, 1L))
+  }
+  d
+}
 
-  tryCatch({
-    path <- withProgress(message = "Downloading Zenodo file...", value = 0.5, {
-      zenodo_download_file(catalog$record$id, selected[[1]])
+load_zenodo_selection <- function(record, download, csv_path = NULL) {
+  dat <- withProgress(message = "Reading and validating CSV...", value = 0.5, {
+    raw <- if (is.null(csv_path)) zenodo_read_csv(download$path) else
+      zenodo_read_zip_csv(download$path, csv_path)
+    prepare_counts(raw)
+  })
+  doi <- if (isTruthy(record$doi)) record$doi else paste0("10.5281/zenodo.", record$id)
+  filename <- paste(c(download$key, csv_path), collapse = " / ")
+  zenodo_loaded(list(data = dat, label = paste0("Zenodo: ", doi, " | ", filename),
+                     provenance = zenodo_provenance(record, filename,
+                                                    zenodo_first_release(record))))
+  showNotification("Zenodo data loaded into dashboard.", type = "message")
+}
+
+load_default_zenodo <- function(catalog, keys) {
+  synthetic <- tolower(basename(keys)) == tolower(default_file)
+  candidates <- keys[synthetic | grepl("\\.zip$", keys, ignore.case = TRUE)]
+  for (key in candidates) {
+    loaded <- tryCatch({
+      d <- download_zenodo_selection(catalog, key)
+      csv_path <- NULL
+      if (!is.null(d$csv_paths)) {
+        csv_path <- d$csv_paths[tolower(basename(d$csv_paths)) == tolower(default_file)]
+        if (!length(csv_path)) {
+          clear_zenodo_download()
+          next
+        }
+        csv_path <- csv_path[1]
+      }
+      load_zenodo_selection(catalog$record, d, csv_path)
+      updateSelectInput(zenodo_session, "zenodo_file", selected = key)
+      if (!is.null(csv_path))
+        updateSelectInput(zenodo_session, "zenodo_csv", selected = csv_path)
+      TRUE
+    }, error = function(e) {
+      clear_zenodo_download()
+      showNotification(paste("Automatic load failed:", conditionMessage(e)),
+                       type = "warning", duration = 10)
+      FALSE
     })
-    # Save immediately so the temporary file can be cleaned up on errors.
-    zenodo_downloaded(list(path = path, key = input$zenodo_file,
-                           record_id = catalog$record$id))
-    if (grepl("\\.zip$", path, ignore.case = TRUE)) {
-      csvs <- zenodo_list_zip_csv(path)
-      updateSelectInput(zenodo_session, "zenodo_csv", choices = csvs$Name,
-                        selected = if (nrow(csvs)) csvs$Name[1] else character(0))
-      showNotification(paste(nrow(csvs), "CSV files found in data/."),
-                       type = if (nrow(csvs)) "message" else "warning")
+    if (loaded) return(invisible(TRUE))
+  }
+  showNotification("The synthetic Zenodo CSV could not be loaded automatically. Select a file or use the bundled dataset.",
+                   type = "warning", duration = 10)
+  invisible(FALSE)
+}
+
+observeEvent(input$zenodo_download, {
+  req(identical(input$counts_source, "zenodo"), zenodo_catalog(), input$zenodo_file)
+  tryCatch({
+    d <- download_zenodo_selection(zenodo_catalog(), input$zenodo_file)
+    if (!is.null(d$csv_paths)) {
+      showNotification(paste(length(d$csv_paths), "CSV files found in the ZIP archive."),
+                       type = if (length(d$csv_paths)) "message" else "warning")
     } else {
       showNotification("CSV downloaded. Click Load into dashboard.", type = "message")
     }
@@ -794,7 +936,6 @@ observeEvent(input$zenodo_download, {
   })
 })
 
-# Validate the selected CSV before replacing the dashboard's active data.
 observeEvent(input$zenodo_load, {
   req(identical(input$counts_source, "zenodo"))
   d <- zenodo_downloaded()
@@ -804,25 +945,15 @@ observeEvent(input$zenodo_load, {
     showNotification("Download the selected file first.", type = "warning")
     return()
   }
-  is_zip <- grepl("\\.zip$", d$path, ignore.case = TRUE)
-  if (is_zip && !isTruthy(input$zenodo_csv)) {
-    showNotification("Select a CSV inside data/.", type = "warning")
-    return()
+  csv_path <- NULL
+  if (!is.null(d$csv_paths)) {
+    csv_path <- input$zenodo_csv
+    if (!isTruthy(csv_path) || !csv_path %in% d$csv_paths) {
+      showNotification("Select a CSV from the ZIP archive.", type = "warning")
+      return()
+    }
   }
-
-  tryCatch({
-    dat <- withProgress(message = "Reading and validating CSV...", value = 0.5, {
-      raw <- if (is_zip) zenodo_read_zip_csv(d$path, input$zenodo_csv) else
-        zenodo_read_csv(d$path)
-      prepare_counts(raw)
-    })
-    r <- catalog$record
-    doi <- if (isTruthy(r$doi)) r$doi else paste0("10.5281/zenodo.", r$id)
-    filename <- if (is_zip) paste0(d$key, " / ", input$zenodo_csv) else d$key
-    # Store data and provenance together, only after successful validation.
-    zenodo_loaded(list(data = dat, label = paste0("Zenodo: ", doi, " | ", filename)))
-    showNotification("Zenodo data loaded into dashboard.", type = "message")
-  }, error = function(e) {
+  tryCatch(load_zenodo_selection(catalog$record, d, csv_path), error = function(e) {
     showNotification(paste("CSV not loaded:", conditionMessage(e)),
                      type = "error", duration = 12)
   })
@@ -846,6 +977,16 @@ counts_data <- reactive({
   validate(need(!inherits(dat, "error"),
                 if (inherits(dat, "error")) conditionMessage(dat) else ""))
   dat
+})
+
+data_provenance <- reactive({
+  counts_data()
+  fields <- switch(input$counts_source,
+    zenodo = zenodo_loaded()$provenance,
+    upload = c("Source" = "Uploaded CSV", "Data file" = input$uploaded_csv$name),
+    default = c("Source" = "Synthetic example dataset", "Data file" = basename(default_file))
+  )
+  c("Dashboard consulted on" = consulted_on, fields)
 })
 
 output$data_summary <- renderText({
@@ -911,7 +1052,7 @@ output$species_selector <- renderUI({
 })
 uiOutput("species_selector")
 
-# A three-page PDF snapshot of the current filters, plots and model tables.
+# The PDF opens with data provenance, followed by the analysis pages.
 # Uses the base R PDF device; no LaTeX installation is required.
 output$download_report <- downloadHandler(
   filename = function() {
@@ -923,6 +1064,7 @@ output$download_report <- downloadHandler(
   },
   content = function(file) {
     # Snapshot all current reactive values before opening the PDF device.
+    provenance <- data_provenance()
     site_name <- isolate(input$selected_site)
     group_name <- isolate(input$selected_group)
     species_name <- isolate(input$selected_species)
@@ -976,6 +1118,7 @@ output$download_report <- downloadHandler(
     grDevices::pdf(file, width = 12, height = 8.5,
                    paper = "special", onefile = TRUE)
     on.exit(grDevices::dev.off(), add = TRUE)
+    provenance_pdf_page(provenance)
 
     group_label <- if (group_name == "All") "All groups" else group_name
     report_page(community, community_abundance, "abundance",
@@ -1099,6 +1242,24 @@ output$site_map <- renderLeaflet({
 })
 ```
 
+Row {data-height=370}
+-----------------------------------------------------------------------
+
+### Data provenance
+
+```{r}
+output$data_provenance <- renderUI({
+  fields <- data_provenance()
+  tags$dl(lapply(names(fields), function(label) {
+    value <- fields[[label]]
+    if (label %in% c("Version DOI", "All-versions DOI") && startsWith(value, "10."))
+      value <- tags$a(value, href = paste0("https://doi.org/", value))
+    tagList(tags$dt(label), tags$dd(value))
+  }))
+})
+uiOutput("data_provenance")
+```
+
 Row {data-height=380}
 -----------------------------------------------------------------------
 
@@ -1132,7 +1293,7 @@ renderPlot({
 })
 ```
 
-Row {data-height=550}
+Row {#model-details data-height=850}
 -----------------------------------------------------------------------
 
 ### Community abundance model details {data-width=500}
@@ -1189,7 +1350,7 @@ animals provide low reliability in population trend estimates, doi: https://doi.
 These are **model-based expectations**, not measured errors of the observed trends.
 They are unavailable if the AR(1) fit fails or for Gaussian abundance models.
 
-The **Download current selection (PDF)** button exports three model-report pages
+The **Download current selection (PDF)** button exports a data provenance page and three model-report pages
 for the selected site, group, and species, plus a static site-location page if
 coordinates are available.
 

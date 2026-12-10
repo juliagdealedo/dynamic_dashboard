@@ -1,0 +1,101 @@
+---
+title: "Pollinator trends dashboard user guide"
+output: html_document
+---
+
+A guide to loading monitoring data, reading trends in abundance and species richness, and exporting your analysis.
+
+## Load data
+
+Use **Data source** in the left sidebar to choose where to load a dataset. The separate **Data type** menu filters the sampling method within that dataset.
+
+### Explore the default example
+
+On startup, the dashboard selects **Zenodo (DOI / URL)** and attempts to load the synthetic pollinator CSV from the prefilled record. To use the bundled example directly, choose **Default dataset**. It contains simulated pollinator records from three sites over 2014--2026, with image, pan-trap, and transect counts. Try changing the **Data type** and **Site** filters to see how the plots and tables respond.
+
+### Upload a CSV from your computer
+
+Choose **Upload a CSV** and select a prepared comma-separated file. The dashboard checks the column names and values before analysing the data. Use the requirements below if the upload shows a validation message.
+
+### Load a dataset from Zenodo
+
+1.  Choose **Zenodo (DOI / URL)**. Enter a public Zenodo DOI, record URL, or numeric record ID, then select **Connect to Zenodo**.
+2.  Choose a CSV or ZIP under **Zenodo file (CSV or ZIP)**, then select **Download file**.
+3.  For a ZIP, choose a file under **CSV in ZIP archive**. The menu shows full paths for CSVs at the root and in nested folders.
+4.  Select **Load into dashboard**. Check **Data provenance** at the top to confirm which file and Zenodo version the analysis uses. The previously loaded Zenodo dataset remains active until another CSV loads successfully.
+
+The CSV format is the same for local uploads and Zenodo files. The prefilled example record is available on Zenodo. [Open the example record](https://doi.org/10.5281/zenodo.25062938).
+
+## Prepare a CSV
+
+Use one header row and one row per year, species, taxonomic group, site, and sampling method where those fields apply. The dashboard adds counts when multiple rows share that combination. Combine repeated records only when summing them makes sense, and remove accidental duplicates before uploading.
+
+| Column | Status | What to enter |
+| --- | --- | --- |
+| `year` | Required | A whole calendar year, such as `2024`. Supply a year on every row. |
+| `species` | Required | A consistent species name or code on every row. Use the same spelling for the same species across years and sites. |
+| `group` | Required | A taxonomic group on every row, such as `bees` or `butterflies`. |
+| `count` | Required | A finite, non-negative number on every row. Use a decimal point for fractional values. A blank or missing count causes validation to fail. |
+| `site` | Optional | A consistent site name or code. Missing or blank values appear as **Unspecified**. |
+| `latitude`, `longitude` | Optional | Coordinates in decimal degrees. Latitude must be between −90 and 90, and longitude between −180 and 180. The map uses complete coordinate pairs from the current selection. Use consistent coordinates for each site. |
+| `data_source` | Optional | The sampling method, such as `Images`, `Pantraps`, or `Transects`. Use consistent spelling to keep records together. Missing or blank values appear as **Unspecified**. |
+
+### Example rows
+
+```csv
+year,species,group,count,site,latitude,longitude,data_source
+2022,Bee_sp01,bees,4,Site_1,37.060,-6.490,Pantraps
+2023,Bee_sp01,bees,0,Site_1,37.060,-6.490,Pantraps
+2024,Bee_sp01,bees,7,Site_1,37.060,-6.490,Pantraps
+```
+
+### Distinguish a recorded zero from a gap
+
+**Enter `0` when the relevant site and method were surveyed and the species was not recorded.** If a survey was skipped, its data were lost, or the count is unknown, leave that observation out of the analysis CSV and retain the reason in your source records.
+
+A species contributes nothing to annual abundance or richness when it has no positive record among the selected observations for that year. For the individual species plot, the dashboard builds the series from the rows for that species. Include explicit zero rows for surveyed years if you want those zero detections to appear in its trend.
+
+The dashboard's assumptions panel describes years without records as zero abundance. In the current implementation, a year with *no rows at all* in the selected series stays absent from the model input. The model uses actual calendar-year gaps and the plot can connect points across those gaps. Check that the observed-year count and plotted points agree with your monitoring history.
+
+## Read the three trend plots
+
+Select a **Data type**, **Site**, and **Group**, then choose a **Species**. All three plots update from the first three filters. The species filter controls the individual series.
+
+-   **Community abundance** sums the selected records within each observed year.
+-   **Community species richness** counts distinct species with a positive count that year. A species recorded at multiple selected sites or by multiple selected methods contributes once to richness.
+-   **Selected species abundance** sums the records for that species within each observed year.
+
+Blue marks show observations and the orange line shows the fitted trend when a model can be estimated. **All sites** and **All data types** pool records. View methods separately when their counts or effort differ. The dashboard reports observed richness and summed abundance, and it does not adjust for sampling effort or treat sites as independent replicates in a hierarchical model.
+
+## Read the model details
+
+1.  **Check the coverage.** Read **Observed years** and **Period** together. Five observed years within a ten-year period means the series has gaps. A trend needs at least three observed years and variation in the response.
+2.  **Check the model and annual change.** Richness and integer abundance use a Poisson model with a log link. Fractional abundance uses a Gaussian model of `log(1 + abundance)`. A Poisson estimate of −5% means the fitted response multiplies by 0.95 per year. For a Gaussian abundance fit, the percentage applies to `1 + abundance`.
+3.  **Read the slope p-value with the estimated change.** It assesses evidence against a zero slope under the fitted model. The annual change tells you the direction and size of the fitted trend. A large p-value can occur when the data are too variable or sparse to distinguish a trend.
+4.  **Check AR(1) convergence and the model note.** The model attempts to account for correlation between adjacent years. **AR(1) phi** describes that correlation and **Latent AR(1) SD** describes variability in the underlying process on the log scale. If the AR(1) fit fails its checks, the dashboard reports a fallback fit without that correlation structure.
+
+The dashboard displays model tables for community abundance and the selected species. The PDF also includes a model table for community richness.
+
+## Assess the reliability of a trend
+
+The dashboard looks up results from simulations with a similar number of observed years, AR(1) correlation, and latent variability. The power lookup also uses a nearby annual growth rate. Read **Simulation grid cell** to see which values were matched. The dashboard uses the closest available simulated settings, without interpolation.
+
+| Metric | How to read it |
+| --- | --- |
+| Expected estimation error | How far the estimated trend tends to be from the known trend in the matched simulations. Smaller values indicate closer estimates in that scenario. |
+| Expected Type M | How much statistically detected trends tend to exaggerate the true magnitude. A factor of 2 means roughly twice the true magnitude under those simulation conditions. |
+| Expected Type S | The proportion of statistically detected trends that point in the wrong direction in the matched simulations. |
+| Expected power | How often a trend of the matched size was detected when it was present. A value of 0.30 means about 30 detections per 100 comparable simulations. |
+| Expected false-positive rate | How often the simulations reported a trend when the true trend was zero. |
+
+Treat these figures as expectations from the simulations. For example, a small p-value alongside high Type M calls for care when quoting the size of the change. Low power means a real trend of the matched size could often go undetected.
+
+If a value is **NA**, read the **Reliability note** and **Model note**. The figures require a suitable Poisson model with a usable AR(1) fit and available simulation results. For richness, the lookup is exploratory because the simulation grid was developed for abundance.
+
+The dashboard credits Julia G. de Aledo, Ignasi Bartomeus, and François Duchenne for the simulation study. [Read the preprint](https://doi.org/10.64898/2026.10.14.759066).
+
+## Download and share your analysis
+
+Once the filters match the analysis you want to keep, select **Download current selection (PDF)** in the sidebar. The report opens with data provenance and includes the three trend plots and their model tables, including available reliability metrics and model notes. It also includes a site-location page when the selection has coordinates.
+
+The dashboard is free to use, and you can download the report at no cost. When sharing a report or reusing its source data, follow the dataset's licence and credit its authors. For Zenodo data, the provenance section shows the file, version DOI, publication date, and licence when supplied by the record.
